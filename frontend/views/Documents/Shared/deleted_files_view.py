@@ -1,0 +1,343 @@
+from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QLabel, QPushButton, 
+                             QHBoxLayout, QTableWidget, QTableWidgetItem,
+                             QHeaderView, QLineEdit, QStackedWidget, QMessageBox)
+from PyQt6.QtGui import QFont, QStandardItemModel, QStandardItem
+from PyQt6.QtCore import Qt, pyqtSignal
+from ..controller.document_controller import DocumentController
+from ..utils.icon_utils import create_back_button, create_search_button
+
+class DeletedFileView(QWidget):
+    file_restored = pyqtSignal(dict)  # Signal to notify parent of file restoration
+    
+    def __init__(self, username, roles, primary_role, token, stack=None):
+        super().__init__()
+
+        self.username = username
+        self.roles = roles
+        self.primary_role = primary_role
+        self.token = token
+        
+        # Initialize controller
+        self.controller = DocumentController(username, roles, primary_role, token)
+
+        self.stack: QStackedWidget = stack
+        self.setWindowTitle("Deleted Files")
+        main_layout = QVBoxLayout()
+
+        # Header with back button
+        header_layout = QHBoxLayout()
+        back_btn = create_back_button(callback=self.go_back)
+
+        search_bar = QLineEdit()
+        search_button = create_search_button(callback=lambda: print("Search button clicked"))
+        search_bar.setPlaceholderText("Search Deleted Files...")
+        search_bar.setMinimumWidth(200)
+        header = QLabel("Deleted Files")
+        header.setFont(QFont("Arial", 16))
+        
+        # Restore All and Erase All buttons
+        restore_all_btn = QPushButton("Restore All")
+        restore_all_btn.clicked.connect(self.handle_restore_all)
+        
+        erase_all_btn = QPushButton("Erase All")
+        erase_all_btn.clicked.connect(self.handle_erase_all)
+        
+        header_layout.addWidget(header)
+        header_layout.addStretch()
+        header_layout.addWidget(restore_all_btn)
+        header_layout.addWidget(erase_all_btn)
+        header_layout.addWidget(search_bar)
+        header_layout.addWidget(search_button)
+        header_layout.addWidget(back_btn)
+        main_layout.addLayout(header_layout)
+
+        # Table logic with Days Remaining column
+        self.table = QTableWidget()
+        self.table.setColumnCount(5)
+        self.table.setHorizontalHeaderLabels(["Filename", "Time", "Extension", "Days Remaining", "Actions"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.itemClicked.connect(self.handle_item_clicked)
+
+        # Load deleted files data using controller
+        self.load_deleted_files()
+        main_layout.addWidget(self.table)
+
+        self.setLayout(main_layout)
+
+    def create_actions_widget(self, filename, deleted_at=None):
+        widget = QWidget()
+        layout = QHBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        details_btn = QPushButton("Details")
+        erase_btn = QPushButton("Erase")
+        restore_btn = QPushButton("Restore")
+        details_btn.clicked.connect(lambda: self.show_file_details(filename, deleted_at))
+        erase_btn.clicked.connect(lambda: self.handle_permanent_delete(filename, deleted_at))
+        restore_btn.clicked.connect(lambda: self.handle_restore(filename, deleted_at))
+        layout.addWidget(details_btn)
+        layout.addWidget(erase_btn)
+        layout.addWidget(restore_btn)
+        widget.setLayout(layout)
+        return widget
+    
+    def create_days_remaining_item(self, days_remaining):
+        """Create a colored item based on days remaining"""
+        if days_remaining is None:
+            item = QTableWidgetItem("N/A")
+        else:
+            item = QTableWidgetItem(f"{days_remaining} days")
+            # Color code based on urgency
+            if days_remaining <= 3:
+                item.setForeground(Qt.GlobalColor.red)
+            elif days_remaining <= 7:
+                item.setForeground(Qt.GlobalColor.darkYellow)
+        return item
+
+    def go_back(self):
+        print("Back button clicked")
+        if self.stack:
+            self.stack.setCurrentIndex(0)  # Assuming dashboard is at index 0
+
+    def add_file_to_table(self, name, time, ext, deleted_at=None, days_remaining=None):
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        self.table.setItem(row, 0, QTableWidgetItem(name))
+        self.table.setItem(row, 1, QTableWidgetItem(time))
+        self.table.setItem(row, 2, QTableWidgetItem(ext))
+        self.table.setItem(row, 3, self.create_days_remaining_item(days_remaining))
+        actions_widget = self.create_actions_widget(name, deleted_at)
+        self.table.setCellWidget(row, 4, actions_widget)
+
+    def handle_item_clicked(self, item):
+        if item.column() != 3:  # Not actions column
+            filename = self.table.item(item.row(), 0).text()
+            print(f"Deleted file row clicked: {filename}")
+    
+    def load_deleted_files(self):
+        """Load and populate deleted files table with days remaining"""
+        # Clear existing rows
+        self.table.setRowCount(0)
+        
+        # Get deleted files from controller
+        files_data = self.controller.get_deleted_files()
+        for file_data in files_data:
+            # Get file info with age calculation
+            file_info = self.controller.get_recycle_bin_file_info(
+                file_data['filename'], 
+                file_data.get('deleted_at')
+            )
+            
+            days_remaining = None
+            if file_info:
+                days_remaining = file_info.get('days_remaining')
+            
+            self.add_file_to_table(
+                file_data['filename'], 
+                file_data.get('time', 'N/A'), 
+                file_data['extension'],
+                file_data.get('deleted_at'),
+                days_remaining
+            )
+    
+    def handle_restore(self, filename, deleted_at=None):
+        """Restore a deleted file"""
+        # Confirmation dialog
+        reply = QMessageBox.question(
+            self, 
+            'Confirm Restore',
+            f"Are you sure you want to restore '{filename}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        
+        if reply == QMessageBox.StandardButton.Yes:
+            success, message = self.controller.restore_file(filename, deleted_at)
+            
+            if success:
+                QMessageBox.information(self, "Success", message)
+                # Emit signal to notify parent
+                self.file_restored.emit({'filename': filename, 'deleted_at': deleted_at})
+                # Refresh the table
+                self.load_deleted_files()
+            else:
+                QMessageBox.warning(self, "Error", message)
+    
+    def handle_permanent_delete(self, filename, deleted_at=None):
+        """Permanently delete a file"""
+        # Confirmation dialog with warning
+        reply = QMessageBox.warning(
+            self, 
+            'Confirm Permanent Delete',
+            f"Are you sure you want to PERMANENTLY delete '{filename}'?\n\nThis action cannot be undone!",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        
+        if reply == QMessageBox.StandardButton.Yes:
+            success, message = self.controller.permanent_delete_file(filename, deleted_at)
+            
+            if success:
+                QMessageBox.information(self, "Success", message)
+                # Refresh the table
+                self.load_deleted_files()
+            else:
+                QMessageBox.warning(self, "Error", message)
+    
+    def handle_restore_all(self):
+        """Restore all deleted files"""
+        # Get all deleted files
+        files_data = self.controller.get_deleted_files()
+        
+        if not files_data:
+            QMessageBox.information(self, "No Files", "There are no deleted files to restore.")
+            return
+        
+        # Confirmation dialog
+        reply = QMessageBox.question(
+            self, 
+            'Confirm Restore All',
+            f"Are you sure you want to restore all {len(files_data)} deleted file(s)?\n\nAll files will be moved back to uploaded files.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        
+        if reply == QMessageBox.StandardButton.Yes:
+            success_count = 0
+            failed_count = 0
+            error_messages = []
+            
+            # Restore each file
+            for file_data in files_data:
+                filename = file_data['filename']
+                deleted_at = file_data.get('deleted_at')
+                
+                success, message = self.controller.restore_file(filename, deleted_at)
+                
+                if success:
+                    success_count += 1
+                    # Emit signal to notify parent
+                    self.file_restored.emit({'filename': filename, 'deleted_at': deleted_at})
+                else:
+                    failed_count += 1
+                    error_messages.append(f"- {filename}: {message}")
+            
+            # Show results
+            if failed_count == 0:
+                QMessageBox.information(
+                    self, 
+                    "Success", 
+                    f"Successfully restored all {success_count} file(s)!"
+                )
+            else:
+                result_msg = f"Restored: {success_count} file(s)\nFailed: {failed_count} file(s)\n\nErrors:\n"
+                result_msg += "\n".join(error_messages[:5])  # Show first 5 errors
+                if len(error_messages) > 5:
+                    result_msg += f"\n... and {len(error_messages) - 5} more"
+                QMessageBox.warning(self, "Partial Success", result_msg)
+            
+            # Refresh the table
+            self.load_deleted_files()
+    
+    def handle_erase_all(self):
+        """Permanently delete all files"""
+        # Get all deleted files
+        files_data = self.controller.get_deleted_files()
+        
+        if not files_data:
+            QMessageBox.information(self, "No Files", "There are no deleted files to erase.")
+            return
+        
+        # Confirmation dialog with strong warning
+        reply = QMessageBox.warning(
+            self, 
+            'Confirm Erase All',
+            f"⚠️ WARNING ⚠️\n\nAre you sure you want to PERMANENTLY delete all {len(files_data)} file(s)?\n\n"
+            f"This action CANNOT be undone!\n\nAll files will be removed from the Recycle Bin forever.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        
+        if reply == QMessageBox.StandardButton.Yes:
+            # Double confirmation for destructive action
+            reply2 = QMessageBox.warning(
+                self,
+                'Final Confirmation',
+                f"This is your LAST CHANCE!\n\n{len(files_data)} file(s) will be permanently deleted.\n\nAre you absolutely sure?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            
+            if reply2 == QMessageBox.StandardButton.Yes:
+                success_count = 0
+                failed_count = 0
+                error_messages = []
+                
+                # Delete each file
+                for file_data in files_data:
+                    filename = file_data['filename']
+                    deleted_at = file_data.get('deleted_at')
+                    
+                    success, message = self.controller.permanent_delete_file(filename, deleted_at)
+                    
+                    if success:
+                        success_count += 1
+                    else:
+                        failed_count += 1
+                        error_messages.append(f"- {filename}: {message}")
+                
+                # Show results
+                if failed_count == 0:
+                    QMessageBox.information(
+                        self, 
+                        "Success", 
+                        f"Successfully erased all {success_count} file(s) permanently."
+                    )
+                else:
+                    result_msg = f"Erased: {success_count} file(s)\nFailed: {failed_count} file(s)\n\nErrors:\n"
+                    result_msg += "\n".join(error_messages[:5])  # Show first 5 errors
+                    if len(error_messages) > 5:
+                        result_msg += f"\n... and {len(error_messages) - 5} more"
+                    QMessageBox.warning(self, "Partial Success", result_msg)
+                
+                # Refresh the table
+                self.load_deleted_files()
+    
+    def show_file_details(self, filename, deleted_at=None):
+        """Show file details dialog"""
+        # Get file details from deleted files
+        files_data = self.controller.get_deleted_files()
+        file_data = None
+        
+        for f in files_data:
+            if f['filename'] == filename:
+                if deleted_at is None or f.get('deleted_at') == deleted_at:
+                    file_data = f
+                    break
+        
+        if file_data:
+            # Get extended info with days remaining
+            file_info = self.controller.get_recycle_bin_file_info(filename, deleted_at)
+            
+            age_days = file_info.get('age_days', 'N/A') if file_info else 'N/A'
+            days_remaining = file_info.get('days_remaining', 'N/A') if file_info else 'N/A'
+            
+            details_text = f"""
+Filename: {file_data['filename']}
+Extension: {file_data['extension']}
+Category: {file_data.get('category', 'N/A')}
+Uploaded by: {file_data.get('uploader', 'N/A')}
+Upload Date: {file_data.get('uploaded_date', 'N/A')}
+Deleted at: {file_data.get('deleted_at', 'N/A')}
+Deleted by: {file_data.get('deleted_by', 'N/A')}
+Days in Recycle Bin: {age_days}
+Days Until Auto-Delete: {days_remaining}
+File Path: {file_data.get('file_path', 'N/A')}
+
+Note: Files are automatically deleted after 15 days in the Recycle Bin.
+            """
+            QMessageBox.information(self, f"File Details - {filename}", details_text.strip())
+        else:
+            QMessageBox.warning(self, "Error", f"Could not find details for '{filename}'")

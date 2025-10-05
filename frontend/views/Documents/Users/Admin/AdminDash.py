@@ -1,0 +1,531 @@
+from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QLabel, QPushButton, 
+                             QHBoxLayout, QFrame, QLineEdit, QScrollArea,
+                             QTableView, QHeaderView,
+                             QSizePolicy, QStackedWidget, QMessageBox)
+from PyQt6.QtGui import QFont, QStandardItemModel, QStandardItem
+from PyQt6.QtCore import Qt
+from ...controller.document_controller import DocumentController
+from ...utils.icon_utils import create_menu_button, create_search_button, IconLoader
+
+
+class AdminDash(QWidget):
+    """
+    Main Admin Dashboard Widget
+    
+    This widget displays a document management interface with:
+    - Header with menu, title, and actions
+    - Collections grid (horizontally scrollable)
+    - Uploaded files list (scrollable table)
+    - Storage usage chart
+    
+    Args: <This fields are necessary for the Router to recognize it as a widget>
+        username (str): The logged-in user's username
+        roles (list): List of user roles
+        primary_role (str): The user's primary role
+        token (str): Authentication token
+    """
+    
+    def __init__(self, username, roles, primary_role, token):
+        super().__init__()
+
+        self.username = username
+        self.roles = roles
+        self.primary_role = primary_role
+        self.token = token
+        
+        self.controller = DocumentController(username, roles, primary_role, token)
+
+        # Track collection widgets for efficient updates
+        self.collection_cards = {}  # {'collection_name': QFrame widget}
+        self.collections_layout = None  # Reference to the layout
+        
+        # Track file data for efficient updates
+        self.file_data_cache = {}  # {'filename': {'time': ..., 'extension': ..., 'row_index': ...}}
+
+        self.stack = QStackedWidget()
+
+        self.dashboard_widget = QWidget()
+        
+        # Auto-cleanup old recycle bin files on startup
+        self.auto_cleanup_recycle_bin()
+        
+        self.init_ui()
+
+        self.stack.addWidget(self.dashboard_widget)
+
+        main_layout = QVBoxLayout()
+        main_layout.addWidget(self.stack)
+        self.setLayout(main_layout)
+
+    def init_ui(self):
+        main_layout = QVBoxLayout()
+
+        # ========== HEADER SECTION ==========
+        header_layout = QHBoxLayout()
+        
+        # Menu button with hamburger icon - using utility
+        menu_btn = create_menu_button(callback=lambda: print("Menu button clicked"))
+        
+        title = QLabel("Documents")
+        add_collection_btn = QPushButton("Add Collection")
+        add_collection_btn.clicked.connect(self.handle_add_collection)
+        delete_btn = QPushButton("Manage Deleted Files")
+        delete_btn.clicked.connect(self.handle_manage_deleted_files)
+            
+        # Changed from QLabel to QLineEdit for text input
+        search_bar = QLineEdit()
+        search_button = create_search_button(callback=lambda: print("Search button clicked"))
+        search_bar.setPlaceholderText("Search Organization...")
+        search_bar.setMinimumWidth(200)
+        
+        header_layout.addWidget(menu_btn)
+        header_layout.addWidget(title)
+        header_layout.addStretch()
+        header_layout.addWidget(add_collection_btn)
+        header_layout.addWidget(delete_btn)
+        header_layout.addWidget(search_bar)
+        header_layout.addWidget(search_button)
+        
+        main_layout.addLayout(header_layout)
+
+        # ========== COLLECTIONS HEADER ==========
+        collections_header = QHBoxLayout()
+        collections_label = QLabel("Collections")
+        upload_link = QPushButton("File Upload Requests")
+        upload_link.clicked.connect(lambda: print("File Upload Requests clicked"))
+        
+        collections_header.addWidget(collections_label)
+        collections_header.addStretch()
+        collections_header.addWidget(upload_link)
+        
+        main_layout.addLayout(collections_header)
+
+        # ========== COLLECTIONS GRID ==========
+        collections_scroll = QScrollArea()
+        collections_scroll.setWidgetResizable(True)
+        collections_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        collections_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        collections_scroll.setFixedHeight(130)
+
+        collections_container = QWidget()
+        self.collections_layout = QHBoxLayout()  # Store as instance variable
+        self.collections_layout.setSpacing(25)
+        
+        # Load collections using controller and track them
+        collections_data = self.controller.get_collections()
+        for collection_data in collections_data:
+            collection = self.create_collection_card(collection_data['name'], collection_data.get('icon', 'folder.png'))
+            collection.mousePressEvent = self.make_collection_click_handler(collection_data['name'])
+            self.collection_cards[collection_data['name']] = collection  # Track widget
+            self.collections_layout.addWidget(collection)
+        
+        self.collections_layout.addStretch()
+        collections_container.setLayout(self.collections_layout)
+        
+        # Set the container as the scroll area's widget
+        collections_scroll.setWidget(collections_container)
+        main_layout.addWidget(collections_scroll)
+
+        # ========== MAIN CONTENT AREA ==========
+        content_layout = QHBoxLayout()
+
+        # --- LEFT SIDE ---
+        files_frame = QFrame()
+        files_frame.setFrameShape(QFrame.Shape.Box)
+        files_layout = QVBoxLayout()
+        
+        # Files header - now a clickable button
+        files_header_layout = QHBoxLayout()
+        files_title = QPushButton("Uploaded Files")
+        files_title.setStyleSheet("text-align: left; font-weight: bold;")
+        files_title.clicked.connect(self.handle_view_uploaded_files)
+        files_header_layout.addWidget(files_title)
+        files_header_layout.addStretch()
+        files_layout.addLayout(files_header_layout)
+
+        # Create a table view and model for files
+        self.files_table = QTableView()
+        self.files_model = QStandardItemModel(0, 3)
+        self.files_model.setHorizontalHeaderLabels(["Filename", "Time", "Extension"])
+        self.files_table.setModel(self.files_model)
+        self.files_table.horizontalHeader().setStretchLastSection(True)
+        self.files_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.files_table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
+        self.files_table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.files_table.clicked.connect(self.handle_file_row_clicked)
+        
+        # Load file data using controller
+        files_data = self.controller.get_files()
+
+        # Populate and track files
+        for idx, file_data in enumerate(files_data):
+            self.add_file_to_table(file_data['filename'], file_data['time'], file_data['extension'])
+            # Track file data in cache
+            self.file_data_cache[file_data['filename']] = {
+                'time': file_data['time'],
+                'extension': file_data['extension'],
+                'row_index': idx
+            }
+        files_layout.addWidget(self.files_table)
+        
+        # New button at bottom right
+        new_btn = QPushButton("+ New")
+        new_btn.clicked.connect(self.handle_add_file)
+
+        new_btn_layout = QHBoxLayout()
+        new_btn_layout.addStretch()
+        new_btn_layout.addWidget(new_btn)
+        files_layout.addLayout(new_btn_layout)
+        
+        files_frame.setLayout(files_layout)
+        content_layout.addWidget(files_frame, 6)
+
+        chart_frame = QFrame()
+        chart_frame.setFrameShape(QFrame.Shape.Box)
+        chart_layout = QVBoxLayout()
+        
+        # Load storage data using controller
+        storage_data = self.controller.get_storage_info()
+        
+        # Placeholder for donut chart (will be custom widget later)
+        chart_placeholder = QLabel(f"{storage_data['usage_percentage']}%\nTotal Size: {storage_data['total_size_gb']} GB")
+        chart_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        chart_placeholder.setMinimumHeight(250)
+        chart_layout.addWidget(chart_placeholder)
+        
+        legend_layout = QVBoxLayout()
+        
+        used_row = QHBoxLayout()
+        used_color = QLabel("■") 
+        used_label = QLabel("Used Storage")
+        used_size = QLabel(f"Actual Size: {storage_data['used_size_gb']} GB")
+        used_row.addWidget(used_color)
+        used_row.addWidget(used_label)
+        used_row.addStretch()
+        used_row.addWidget(used_size)
+
+        free_row = QHBoxLayout()
+        free_color = QLabel("□")
+        free_label = QLabel("Free Space")
+        free_size = QLabel(f"Unused Size: {storage_data['free_size_gb']} GB")
+        free_row.addWidget(free_color)
+        free_row.addWidget(free_label)
+        free_row.addStretch()
+        free_row.addWidget(free_size)
+        
+        legend_layout.addLayout(used_row)
+        legend_layout.addLayout(free_row)
+        
+        chart_layout.addLayout(legend_layout)
+        chart_frame.setLayout(chart_layout)
+        content_layout.addWidget(chart_frame, 4)  # Takes 40% of width
+
+        # Add content section to main layout
+        main_layout.addLayout(content_layout)
+
+        # Set the main layout for this widget
+        self.dashboard_widget.setLayout(main_layout)
+
+    def create_collection_card(self, name, icon_filename="folder.png"):
+        """
+        Creates a single collection card widget
+        
+        Args:
+            name (str): Display name for the collection
+            icon_filename (str): Icon filename from Assets folder (default: "folder.png")
+            
+        Returns:
+            QFrame: A frame containing the collection card UI
+        """
+        card = QFrame()
+        card.setFrameShape(QFrame.Shape.Box)  # Add border for visibility
+        card.setFixedSize(90, 90)
+        card.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        
+        # Vertical layout: icon stacked on top of label
+        layout = QVBoxLayout()
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        # Load icon using IconLoader
+        icon = IconLoader.create_icon_label(icon_filename, size=(32, 32), alignment=Qt.AlignmentFlag.AlignCenter)
+        
+        label = QLabel(name)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        layout.addWidget(icon)
+        layout.addWidget(label)
+        card.setLayout(layout)
+        
+        return card
+
+    def add_file_to_table(self, name, time, ext):
+        """
+        Adds a file row to the files table (QTableView/QStandardItemModel)
+        Args:
+            name (str): Filename
+            time (str): Upload time
+            ext (str): File extension
+        """
+        row = [QStandardItem(name), QStandardItem(time), QStandardItem(ext)]
+        self.files_model.appendRow(row)
+
+    def handle_file_row_clicked(self, index):
+            # Get filename from the model
+            filename = self.files_model.item(index.row(), 0).text()
+            print(f"File row clicked: {filename}")
+
+    def deleted_click_handler(self, event):
+        def handler(event):
+            print("Deleted Files clicked")
+            from ...Shared.deleted_files_view import DeletedFileView
+            deleted_file_view = DeletedFileView(self.username, self.roles, self.primary_role, self.token, stack=self.stack)
+            self.stack.addWidget(deleted_file_view)
+            self.stack.setCurrentWidget(deleted_file_view)
+        return handler
+    
+    def make_collection_click_handler(self, name):
+        def handler(event):
+            print(f"Collection clicked: {name}")
+            from ...Shared.collection_view import CollectionView
+            collection_view = CollectionView(
+                self.username,
+                self.roles,
+                self.primary_role,
+                self.token,
+                collection_name=name,
+                stack=self.stack)
+
+            collection_view.file_uploaded.connect(self.on_file_uploaded)
+
+            self.stack.addWidget(collection_view)
+            self.stack.setCurrentWidget(collection_view)
+        return handler
+
+    def handle_add_collection(self):
+        """Open the add collection dialog popup"""
+        print("Add Collection clicked - Opening dialog")
+        from ...Shared.add_collection_dialog import AddCollectionDialog
+        dialog = AddCollectionDialog(self)
+        dialog.collection_created.connect(self.on_collection_created)
+        dialog.exec()  # Show modal dialog
+    
+    def handle_add_file(self):
+        """Open the file upload dialog popup"""
+        print("Add file clicked - Opening dialog")
+        from ...Shared.file_upload_dialog import FileUploadDialog
+        dialog = FileUploadDialog(self, username=self.username, role=self.primary_role)
+        dialog.file_uploaded.connect(self.on_file_uploaded)
+        dialog.exec()
+    
+    def on_collection_created(self, collection_data):
+        """Handle collection created event - incremental update"""
+        print(f"Collection created: {collection_data}")
+        
+        collection_name = collection_data.get('name')
+        if not collection_name:
+            # Fallback to full refresh if name not provided
+            self.refresh_collections()
+            return
+        
+        # Check if collection already exists (avoid duplicates)
+        if collection_name in self.collection_cards:
+            print(f"Collection '{collection_name}' already exists, skipping.")
+            return
+        
+        # Add single collection instead of full refresh
+        card = self.create_collection_card(
+            collection_name, 
+            collection_data.get('icon', 'folder.png')
+        )
+        card.mousePressEvent = self.make_collection_click_handler(collection_name)
+        self.collection_cards[collection_name] = card
+        
+        # Insert before the stretch (which is at the last position)
+        insert_position = self.collections_layout.count() - 1
+        self.collections_layout.insertWidget(insert_position, card)
+        print(f"Added new collection to UI: {collection_name}")
+    
+    def on_file_uploaded(self, file_data):
+        """Handle file uploaded event - incremental update"""
+        print(f"File uploaded: {file_data}")
+        
+        filename = file_data.get('filename')
+        if not filename:
+            # Fallback to full refresh if filename not provided
+            self.refresh_files_table()
+            return
+        
+        # Check if file already exists
+        if filename in self.file_data_cache:
+            # Update existing file data
+            row_idx = self.file_data_cache[filename]['row_index']
+            self.files_model.item(row_idx, 0).setText(file_data.get('filename', filename))
+            self.files_model.item(row_idx, 1).setText(file_data.get('time', ''))
+            self.files_model.item(row_idx, 2).setText(file_data.get('extension', ''))
+            
+            # Update cache
+            self.file_data_cache[filename]['time'] = file_data.get('time', '')
+            self.file_data_cache[filename]['extension'] = file_data.get('extension', '')
+            print(f"Updated existing file in UI: {filename}")
+        else:
+            # Add new file
+            self.add_file_to_table(
+                file_data.get('filename', ''),
+                file_data.get('time', ''),
+                file_data.get('extension', '')
+            )
+            
+            # Add to cache
+            self.file_data_cache[filename] = {
+                'time': file_data.get('time', ''),
+                'extension': file_data.get('extension', ''),
+                'row_index': self.files_model.rowCount() - 1
+            }
+            print(f"Added new file to UI: {filename}")
+    
+    def refresh_collections(self):
+        """Efficiently refresh the collections grid with incremental updates"""
+        if not self.collections_layout:
+            return
+        
+        # Get fresh data from controller
+        collections_data = self.controller.get_collections()
+        fresh_collection_names = {col['name'] for col in collections_data}
+        current_collection_names = set(self.collection_cards.keys())
+        
+        # Identify changes
+        removed_collections = current_collection_names - fresh_collection_names
+        new_collections = [col for col in collections_data if col['name'] not in current_collection_names]
+        
+        # Remove deleted collections
+        for removed_name in removed_collections:
+            widget = self.collection_cards.pop(removed_name)
+            self.collections_layout.removeWidget(widget)
+            widget.deleteLater()
+            print(f"Removed collection: {removed_name}")
+        
+        # Add new collections (insert before the stretch item)
+        for new_collection_data in new_collections:
+            card = self.create_collection_card(
+                new_collection_data['name'], 
+                new_collection_data.get('icon', 'folder.png')
+            )
+            card.mousePressEvent = self.make_collection_click_handler(new_collection_data['name'])
+            self.collection_cards[new_collection_data['name']] = card
+            
+            # Insert before the stretch (which is at the last position)
+            insert_position = self.collections_layout.count() - 1
+            self.collections_layout.insertWidget(insert_position, card)
+            print(f"Added collection: {new_collection_data['name']}")
+    
+    def refresh_files_table(self):
+        """Efficiently refresh the uploaded files table with incremental updates"""
+        # Get fresh data from controller
+        files_data = self.controller.get_files()
+        fresh_files = {f['filename']: f for f in files_data}
+        
+        current_filenames = set(self.file_data_cache.keys())
+        fresh_filenames = set(fresh_files.keys())
+        
+        # Identify changes
+        removed_files = current_filenames - fresh_filenames
+        new_files = fresh_filenames - current_filenames
+        existing_files = current_filenames & fresh_filenames
+        
+        # Check for modified files (data changed but file still exists)
+        modified_files = set()
+        for filename in existing_files:
+            cached = self.file_data_cache[filename]
+            fresh = fresh_files[filename]
+            if cached['time'] != fresh['time'] or cached['extension'] != fresh['extension']:
+                modified_files.add(filename)
+        
+        # Remove deleted files (sort by row index descending to avoid index shifting issues)
+        for filename in sorted(removed_files, 
+                              key=lambda f: self.file_data_cache[f]['row_index'], 
+                              reverse=True):
+            row_idx = self.file_data_cache[filename]['row_index']
+            self.files_model.removeRow(row_idx)
+            del self.file_data_cache[filename]
+            print(f"Removed file: {filename}")
+        
+        # Update modified files
+        for filename in modified_files:
+            row_idx = self.file_data_cache[filename]['row_index']
+            fresh = fresh_files[filename]
+            
+            self.files_model.item(row_idx, 0).setText(fresh['filename'])
+            self.files_model.item(row_idx, 1).setText(fresh['time'])
+            self.files_model.item(row_idx, 2).setText(fresh['extension'])
+            
+            # Update cache
+            self.file_data_cache[filename]['time'] = fresh['time']
+            self.file_data_cache[filename]['extension'] = fresh['extension']
+            print(f"Updated file: {filename}")
+        
+        # Add new files
+        for filename in new_files:
+            fresh = fresh_files[filename]
+            self.add_file_to_table(fresh['filename'], fresh['time'], fresh['extension'])
+            
+            # Add to cache with current row index
+            self.file_data_cache[filename] = {
+                'time': fresh['time'],
+                'extension': fresh['extension'],
+                'row_index': self.files_model.rowCount() - 1
+            }
+            print(f"Added file: {filename}")
+        
+        # Rebuild row indices after all changes (removals shift indices)
+        if removed_files:
+            self._rebuild_file_indices()
+    
+    def handle_manage_deleted_files(self):
+        print("Manage Deleted Files clicked")
+        from ...Shared.deleted_files_view import DeletedFileView
+        deleted_view = DeletedFileView(self.username, self.roles, self.primary_role, self.token, stack=self.stack)
+        deleted_view.file_restored.connect(self.on_file_restored)
+        self.stack.addWidget(deleted_view)
+        self.stack.setCurrentWidget(deleted_view)
+    
+    def handle_view_uploaded_files(self):
+        """Open the uploaded files view"""
+        print("View Uploaded Files clicked")
+        from ...Shared.uploaded_files_view import UploadedFilesView
+        uploaded_view = UploadedFilesView(self.username, self.roles, self.primary_role, self.token, stack=self.stack)
+        uploaded_view.file_deleted.connect(self.on_file_deleted)
+        uploaded_view.file_uploaded.connect(self.on_file_uploaded)
+        self.stack.addWidget(uploaded_view)
+        self.stack.setCurrentWidget(uploaded_view)
+    
+    def on_file_deleted(self, file_data):
+        """Handle file deleted event - refresh the files table"""
+        print(f"File deleted: {file_data}")
+        self.refresh_files_table()
+    
+    def on_file_restored(self, file_data):
+        """Handle file restored event - refresh the files table"""
+        print(f"File restored: {file_data}")
+        self.refresh_files_table()
+    
+    def auto_cleanup_recycle_bin(self):
+        """Automatically cleanup old files from recycle bin on startup"""
+        try:
+            success, message, count = self.controller.cleanup_old_recycle_bin_files(days=15)
+            if success and count > 0:
+                print(f"Auto-cleanup: {message}")
+            elif not success:
+                print(f"Auto-cleanup failed: {message}")
+        except Exception as e:
+            print(f"Error during auto-cleanup: {str(e)}")
+    
+    def _rebuild_file_indices(self):
+        """
+        Rebuild row indices in file_data_cache after removals.
+        This ensures cache indices match actual model row positions.
+        """
+        # Iterate through model rows and update cache with correct indices
+        for row_idx in range(self.files_model.rowCount()):
+            filename = self.files_model.item(row_idx, 0).text()
+            if filename in self.file_data_cache:
+                self.file_data_cache[filename]['row_index'] = row_idx
